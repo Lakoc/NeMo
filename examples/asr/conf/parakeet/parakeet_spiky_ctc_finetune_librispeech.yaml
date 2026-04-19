@@ -1,0 +1,218 @@
+# Fine-tuning config for nvidia/parakeet-ctc-* on LibriSpeech.
+#
+# Usage:
+#   python examples/asr/asr_ctc/finetune_parakeet_left_ce.py \
+#       model.train_ds.manifest_filepath=/data/librispeech/train_manifest.json \
+#       model.validation_ds.manifest_filepath=/data/librispeech/dev_clean_manifest.json \
+#       model.pretrained_model=nvidia/parakeet-ctc-1.1b   # or a local .nemo path
+#
+# The tokenizer dir will be extracted automatically from the pretrained .nemo file.
+# If you supply a local .nemo file, you can also point tokenizer.dir at the extracted path.
+
+name: "Parakeet-CTC-LeftCE-LibriSpeech_frozen_enc_4layers"
+
+# ── Pretrained model ──────────────────────────────────────────────────────────
+# Set to a HuggingFace model-card name (e.g. "nvidia/parakeet-ctc-0.6b") or to
+# a local .nemo file path.  The training script calls
+# `EncDecCTCModelBPE.from_pretrained()` with this value and then swaps the loss.
+pretrained_model: "nvidia/parakeet-ctc-1.1b"
+
+# ── Loss mixing ───────────────────────────────────────────────────────────────
+# ctc_weight + ce_weight should normally sum to 1.
+# Set ctc_weight=0 to train with CE-only once the model is already well aligned.
+spiky_ctc:
+  ctc_weight: 0.0        # weight on the standard CTC loss term
+  ce_weight: 1.0         # weight on the left-aligned CE loss term
+  n_lstm_layers: 4         # number of new trainable ConformerLayers on top of the frozen encode: 4         # number of new trainable ConformerLayers on top of the frozen encoder
+  detach_encoder: false   # stop gradients into the pretrained encoder (recommended)
+  # blank_id is inferred at runtime from the tokenizer; override here if needed.
+  blank_id: null
+  # Whether to derive CE targets from ground-truth transcripts (True, recommended
+  # for fine-tuning) or from the model's own greedy predictions (False).
+  use_gt_targets: true
+  # ignore_index used for padded positions in the CE target tensor
+  ignore_index: -100
+  tie_weights: true
+  ctc_no_repeat_weight: 0.0
+  freeze_decoder: true
+#  freeze_encoder_first_n_layers: 32
+  llm_model_name: null
+  reduction: "mean_volume"
+
+# ── Freeze options ────────────────────────────────────────────────────────────
+# freeze_encoder: true   → only the linear decoder head is updated (fast).
+# freeze_encoder: false  → end-to-end fine-tuning (recommended for CE objective).
+freeze_encoder: true
+
+model:
+  sample_rate: 16000
+  log_prediction: true
+  ctc_reduction: 'mean_volume'
+  skip_nan_grad: false
+
+  train_ds:
+    manifest_filepath:
+      - data/train_clean_100.json
+      - data/train_clean_360.json
+      - data/train_other_500.json
+    sample_rate: ${model.sample_rate}
+    batch_size: 96
+    shuffle: true
+    num_workers: 16
+    pin_memory: true
+    max_duration: 30.0   # LibriSpeech longest utterance is ~30 s; 20 s covers >99%
+    min_duration: 0.1
+    is_tarred: false
+    tarred_audio_filepaths: null
+    shuffle_n: 2048
+    bucketing_strategy: "fully_randomized"
+    bucketing_batch_size: null
+
+  validation_ds:
+    manifest_filepath:
+      - data/dev_clean.json
+      - data/dev_other.json
+    sample_rate: ${model.sample_rate}
+    batch_size: 24
+    shuffle: false
+    use_start_end_token: false
+    num_workers: 8
+    pin_memory: true
+
+  test_ds:
+    manifest_filepath:
+      - data/test_clean.json
+      - data/test_other.json
+    sample_rate: ${model.sample_rate}
+    batch_size: 24
+    shuffle: false
+    use_start_end_token: false
+    num_workers: 8
+    pin_memory: true
+
+  # tokenizer dir will be populated automatically by the training script from
+  # the pretrained .nemo file; leave as ??? and let the script fill it, or point
+  # it at an already-extracted tokenizer directory.
+  tokenizer:
+    dir: ???
+    type: bpe
+#
+#  ce_tokenizer:
+#    dir: ""          # leave empty to use hf_model instead
+#    hf_model: "Qwen/Qwen3.5-0.8B"   # set this to use HF tokenizer
+#    type: bpe
+
+  # ── Encoder / Decoder / Preprocessor ──────────────────────────────────────
+  # These match the parakeet-ctc-1.1b architecture (FastConformer XXLarge).
+  # They are read from the pretrained checkpoint so we only need them here for
+  # the model to initialise before weight loading.
+
+  preprocessor:
+    _target_: nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor
+    sample_rate: ${model.sample_rate}
+    normalize: "per_feature"
+    window_size: 0.025
+    window_stride: 0.01
+    window: "hann"
+    features: 128        # parakeet uses 128-dim log-mel
+    n_fft: 512
+    log: true
+    frame_splicing: 1
+    dither: 0.00001
+    pad_to: 0
+    pad_value: 0.0
+
+  spec_augment: null
+
+  encoder:
+    _target_: nemo.collections.asr.modules.ConformerEncoder
+    feat_in: ${model.preprocessor.features}
+    feat_out: -1
+    n_layers: 42              # parakeet-ctc-1.1b (XXLarge)
+    d_model: 1024
+    subsampling: dw_striding
+    subsampling_factor: 8
+    subsampling_conv_channels: 256
+    causal_downsampling: false
+    ff_expansion_factor: 4
+    self_attention_model: rel_pos
+    n_heads: 8
+    att_context_size: [-1, -1]
+    att_context_style: regular
+    xscaling: false           # XXLarge uses xscaling=False
+    untie_biases: true
+    pos_emb_max_len: 5000
+    conv_kernel_size: 5       # XXLarge uses kernel 5
+    conv_norm_type: 'batch_norm'
+    conv_context_size: null
+    dropout: 0.0
+    dropout_pre_encoder: 0.0
+    dropout_emb: 0.0
+    dropout_att: 0.0
+
+  decoder:
+    _target_: nemo.collections.asr.modules.ConvASRDecoder
+    feat_in: null
+    num_classes: -1
+    vocabulary: []
+
+  interctc:
+    loss_weights: []
+    apply_at_layers: []
+
+  # ── Optimizer: lower LR for fine-tuning ───────────────────────────────────
+  optim:
+    name: adamw
+    lr: 2e-3
+    betas: [0.9, 0.98]
+    weight_decay: 1e-4
+    sched:
+      name: CosineAnnealing
+      warmup_steps: 2000
+      warmup_ratio: null
+      min_lr: 1e-6
+
+trainer:
+  devices: -1
+  num_nodes: 1
+  max_epochs: 100
+  max_steps: -1
+  val_check_interval: 1.0
+  accelerator: auto
+  strategy:
+    _target_: lightning.pytorch.strategies.DDPStrategy
+    gradient_as_bucket_view: true
+  accumulate_grad_batches: 4
+  gradient_clip_val: 1.0
+  precision: bf16
+  log_every_n_steps: 50
+  enable_progress_bar: true
+  num_sanity_val_steps: 0
+  check_val_every_n_epoch: 1
+  sync_batchnorm: true
+  enable_checkpointing: false
+  logger: false
+  benchmark: false
+
+exp_manager:
+  exp_dir: null
+  name: ${name}
+  create_tensorboard_logger: false
+  create_wandb_logger: True
+  create_checkpoint_callback: true
+  resume_if_exists: False
+  resume_from_checkpoint: null
+    #  resume_from_checkpoint: '/data/user_data/apolok/NeMo/nemo_experiments/Parakeet-CTC-LeftCE-LibriSpeech/2026-03-11_09-58-32/checkpoints/Parakeet-CTC-LeftCE-LibriSpeech--val_wer=0.0210-epoch=10-last.ckpt'
+  checkpoint_callback_params:
+    monitor: "val_wer"
+    mode: "min"
+    save_top_k: 5
+    always_save_nemo: true
+  resume_ignore_no_checkpoint: false
+  wandb_logger_kwargs:
+    name: ${name}
+    project: align_left
+    entity: wavlab-cmu
+    log_model: false
+    id: null
+
